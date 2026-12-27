@@ -2,27 +2,29 @@
 
 ## 1. Context
 
-A user question is often too vague for retrieval. Query rewriting turns that question into a search query that names the order, customer, or SKU the retriever needs.
+A warehouse user often asks a vague question such as `how much did they pay for the tea order?`. Query rewriting turns that question into a search query that names `ORD-1001` or `SKU-TEA`.
 
-This lab rewrites `how much did they pay for the tea order?` and retrieves the `ORD-1001` packing note.
+This lab rewrites two questions, retrieves from pgvector, and rejects an empty question.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `QueryRewriteLab`.
 
-The application must print the original question, a non-empty rewritten query, and a retrieved passage that contains `ORD-1001`.
+The application must print a non-empty rewritten query, a retrieved passage that contains `ORD-1001`, and reject an empty question.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
+docker start learnpath-pgvector
 docker start learnpath-ollama
+$env:GROQ_API_KEY = "<your-groq-key>"
 ```
 
 This lab is self-contained.
@@ -38,6 +40,8 @@ dotnet new console -n QueryRewriteLab -f net10.0
 cd QueryRewriteLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Npgsql --version 10.0.4
+dotnet add package Pgvector --version 0.3.2
 ```
 
 ### Step 2 – Replace Program.cs
@@ -45,51 +49,82 @@ dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
+using Npgsql;
 using OpenAI;
 using OpenAI.Chat;
 using OpenAI.Embeddings;
+using Pgvector;
 
-var chunks = new[]
+await IndexAsync();
+await RunAsync("how much did they pay for the tea order?");
+await RunAsync("where was the Northwind mug packed?");
+await RunAsync("   ");
+
+static async Task RunAsync(string original)
 {
-    "DOC-1 ORD-1001 Northwind Retail packing note. Total 32.08. SKU-TEA 12.50. SKU-MUG 7.08.",
-    "DOC-2 Contoso Cafe restock note for SKU-TEA.",
-    "DOC-3 Fabrikam Foods invoice for SKU-MUG 7.08."
-};
+    if (string.IsNullOrWhiteSpace(original))
+    {
+        Console.WriteLine("Question '': rejected");
+        return;
+    }
 
-string original = "how much did they pay for the tea order?";
-IChatClient chat = CreateChatClient();
-ChatResponse rewrite = await chat.GetResponseAsync(
-    "Rewrite the user question as a short search query for Northwind order documents. " +
-    "Keep order identifiers and totals if they are implied. Reply with the query only.\n" +
-    $"Question: {original}");
-string rewritten = rewrite.Text.Trim();
-Console.WriteLine($"Original: {original}");
-Console.WriteLine($"Rewritten: {rewritten}");
+    IChatClient chat = CreateChatClient();
+    ChatResponse rewrite = await chat.GetResponseAsync(
+        "Rewrite the user question as a short search query for Northwind order documents. " +
+        "Keep order identifiers and product names if they are implied. Reply with the query only.\n" +
+        $"Question: {original}");
+    string rewritten = string.IsNullOrWhiteSpace(rewrite.Text) ? original : rewrite.Text.Trim();
+    string retrieved = await RetrieveAsync(rewritten);
+    Console.WriteLine($"Original: {original}");
+    Console.WriteLine($"Rewritten: {rewritten}");
+    Console.WriteLine($"Retrieved: {retrieved}");
+}
 
-IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
-string retrieved = await RetrieveAsync(embeddings, chunks, rewritten);
-Console.WriteLine($"Retrieved: {retrieved}");
-
-static async Task<string> RetrieveAsync(
-    IEmbeddingGenerator<string, Embedding<float>> embeddings,
-    string[] chunks,
-    string query)
+static async Task IndexAsync()
 {
-    Embedding<float> queryEmbedding = await embeddings.GenerateAsync(query);
-    string best = chunks[0];
-    double bestScore = double.NegativeInfinity;
+    var chunks = new[]
+    {
+        "DOC-1 ORD-1001 Northwind Retail packing note. Total 32.08. SKU-TEA 12.50. SKU-MUG 7.08. Packed at WH-NORTH.",
+        "DOC-2 Contoso Cafe restock note for SKU-TEA.",
+        "DOC-3 Fabrikam Foods invoice for SKU-MUG 7.08."
+    };
+
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> first = await embeddings.GenerateAsync(chunks[0]);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
+    await connection.ReloadTypesAsync();
+    await ExecuteAsync(connection, $"DROP TABLE IF EXISTS rag_chunks_10_01; CREATE TABLE rag_chunks_10_01 (chunk_text text not null, embedding vector({first.Vector.Length}) not null)");
     foreach (string chunk in chunks)
     {
         Embedding<float> embedding = await embeddings.GenerateAsync(chunk);
-        double score = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
-        if (score > bestScore)
-        {
-            bestScore = score;
-            best = chunk;
-        }
+        await using NpgsqlCommand insert = new("INSERT INTO rag_chunks_10_01 (chunk_text, embedding) VALUES ($1, $2)", connection);
+        insert.Parameters.AddWithValue(chunk);
+        insert.Parameters.AddWithValue(new Vector(embedding.Vector.ToArray()));
+        await insert.ExecuteNonQueryAsync();
     }
+}
 
-    return best;
+static async Task<string> RetrieveAsync(string query)
+{
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> embedding = await embeddings.GenerateAsync(query);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await using NpgsqlCommand search = new("SELECT chunk_text FROM rag_chunks_10_01 ORDER BY embedding <=> $1 LIMIT 1", connection);
+    search.Parameters.AddWithValue(new Vector(embedding.Vector.ToArray()));
+    return (string?)await search.ExecuteScalarAsync() ?? string.Empty;
+}
+
+static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+{
+    await using NpgsqlCommand command = new(sql, connection);
+    await command.ExecuteNonQueryAsync();
 }
 
 static IChatClient CreateChatClient()
@@ -131,21 +166,6 @@ static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
         options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
         .AsIEmbeddingGenerator();
 }
-
-static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
-{
-    double dot = 0;
-    double leftNorm = 0;
-    double rightNorm = 0;
-    for (int i = 0; i < left.Length; i++)
-    {
-        dot += left[i] * right[i];
-        leftNorm += left[i] * left[i];
-        rightNorm += right[i] * right[i];
-    }
-
-    return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
-}
 ```
 
 ### Step 3 – Build
@@ -162,12 +182,15 @@ dotnet run
 
 ## 6. Expected Output
 
-The rewritten query varies. The original line must contain the user question. The rewritten line must be non-empty. The retrieved passage must contain `ORD-1001`.
+The rewritten text varies. The first retrieved passage must contain `ORD-1001`. The empty question must print:
+
+```text
+Question '': rejected
+```
 
 ## 7. Verification
 
-1. Confirm the original question is printed.
-2. Confirm the rewritten query is not empty.
-3. Confirm the retrieved passage contains `ORD-1001`.
-4. Confirm chat uses Groq, OpenAI, or Ollama.
-5. Confirm embeddings use OpenAI or Ollama.
+1. Confirm the first rewritten query is not empty.
+2. Confirm the first retrieved passage contains `ORD-1001`.
+3. Confirm the second question also prints a rewritten query and a retrieved passage.
+4. Confirm the empty question is rejected.

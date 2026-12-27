@@ -2,24 +2,27 @@
 
 ## 1. Context
 
-Small chunks retrieve well. Generation often needs the parent document. Parent-child retrieval matches a child chunk, then returns the parent packing note.
+A child chunk can be the best match, but the answer often needs the parent document. **Parent-child retrieval** finds the child, then loads the parent packing note from SQL Server.
 
-This lab stores child chunks for `DOC-1`, retrieves the child that mentions `32.08`, and prints the parent document.
+This lab retrieves a child about `lane B`, loads parent `DOC-PACK`, and rejects an unknown child id.
 
 ## 2. Goal
 
-Create a .NET 10 console application named `ParentChildRetrievalLab`.
+Create a .NET 10 console application named `ParentChildLab`.
 
-The application must print the matched child chunk and the parent document `DOC-1`.
+The application must print the child hit, the parent document containing `32.08`, and `Parent missing: DOC-UNKNOWN`.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
+docker start learnpath-sql
+docker start learnpath-pgvector
 docker start learnpath-ollama
 ```
 
@@ -32,59 +35,104 @@ This lab is self-contained.
 ```powershell
 mkdir C:\LearnPath\Module10\Lab08
 cd C:\LearnPath\Module10\Lab08
-dotnet new console -n ParentChildRetrievalLab -f net10.0
-cd ParentChildRetrievalLab
+dotnet new console -n ParentChildLab -f net10.0
+cd ParentChildLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Microsoft.Data.SqlClient --version 6.1.8
+dotnet add package Npgsql --version 10.0.4
+dotnet add package Pgvector --version 0.3.2
 ```
 
 ### Step 2 – Replace Program.cs
 
 ```csharp
 using System.ClientModel;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.AI;
+using Npgsql;
 using OpenAI;
 using OpenAI.Embeddings;
+using Pgvector;
 
-var parents = new Dictionary<string, string>
+await SeedParentAsync();
+await IndexChildrenAsync();
+string child = await RetrieveChildAsync("Which lane is ORD-1001 on?");
+Console.WriteLine($"Child: {child}");
+Console.WriteLine($"Parent: {await LoadParentAsync("DOC-PACK")}");
+Console.WriteLine($"Parent: {await LoadParentAsync("DOC-UNKNOWN")}");
+
+static async Task SeedParentAsync()
 {
-    ["DOC-1"] = "ORD-1001 Northwind Retail packing note. SKU-TEA 12.50. SKU-MUG 7.08. Total 32.08. Warehouse WH-NORTH.",
-    ["DOC-2"] = "Contoso Cafe restock note. SKU-TEA quantity 20."
-};
-
-var children = new[]
-{
-    new ChildChunk("DOC-1", "SKU-TEA 12.50"),
-    new ChildChunk("DOC-1", "SKU-MUG 7.08"),
-    new ChildChunk("DOC-1", "Total 32.08"),
-    new ChildChunk("DOC-2", "SKU-TEA quantity 20")
-};
-
-IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
-ChildChunk child = await RetrieveAsync(embeddings, children, "What is the total of ORD-1001?");
-Console.WriteLine($"Child: {child.ParentId} {child.Text}");
-Console.WriteLine($"Parent: {child.ParentId} {parents[child.ParentId]}");
-
-static async Task<ChildChunk> RetrieveAsync(
-    IEmbeddingGenerator<string, Embedding<float>> embeddings,
-    ChildChunk[] children,
-    string query)
-{
-    Embedding<float> queryEmbedding = await embeddings.GenerateAsync(query);
-    ChildChunk best = children[0];
-    double bestScore = double.NegativeInfinity;
-    foreach (ChildChunk child in children)
+    const string master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
+    await using (SqlConnection connection = new(master))
     {
-        Embedding<float> embedding = await embeddings.GenerateAsync($"{child.ParentId} {child.Text}");
-        double score = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
-        if (score > bestScore)
-        {
-            bestScore = score;
-            best = child;
-        }
+        await connection.OpenAsync();
+        await using SqlCommand createDb = new("IF DB_ID('NorthwindKnowledge1008') IS NULL CREATE DATABASE [NorthwindKnowledge1008];", connection);
+        await createDb.ExecuteNonQueryAsync();
     }
 
-    return best;
+    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindKnowledge1008;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
+    await db.OpenAsync();
+    await using SqlCommand seed = new("""
+        IF OBJECT_ID('dbo.ParentDocuments') IS NULL
+        CREATE TABLE dbo.ParentDocuments (DocumentId nvarchar(40) PRIMARY KEY, Body nvarchar(max) NOT NULL);
+        MERGE dbo.ParentDocuments AS target
+        USING (SELECT 'DOC-PACK' AS DocumentId, 'Parent packing note. ORD-1001 Northwind Retail total 32.08. Staged on lane B at WH-NORTH.' AS Body) AS source
+        ON target.DocumentId = source.DocumentId
+        WHEN MATCHED THEN UPDATE SET Body = source.Body
+        WHEN NOT MATCHED THEN INSERT VALUES (source.DocumentId, source.Body);
+        """, db);
+    await seed.ExecuteNonQueryAsync();
+}
+
+static async Task IndexChildrenAsync()
+{
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> child = await embeddings.GenerateAsync("Staged on lane B.");
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
+    await connection.ReloadTypesAsync();
+    await ExecuteAsync(connection, $"DROP TABLE IF EXISTS rag_chunks_10_08; CREATE TABLE rag_chunks_10_08 (parent_id text, child_text text, embedding vector({child.Vector.Length}))");
+    await using NpgsqlCommand insert = new("INSERT INTO rag_chunks_10_08 (parent_id, child_text, embedding) VALUES ($1, $2, $3)", connection);
+    insert.Parameters.AddWithValue("DOC-PACK");
+    insert.Parameters.AddWithValue("Staged on lane B.");
+    insert.Parameters.AddWithValue(new Vector(child.Vector.ToArray()));
+    await insert.ExecuteNonQueryAsync();
+}
+
+static async Task<string> RetrieveChildAsync(string question)
+{
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> query = await embeddings.GenerateAsync(question);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await using NpgsqlCommand search = new("SELECT parent_id, child_text FROM rag_chunks_10_08 ORDER BY embedding <=> $1 LIMIT 1", connection);
+    search.Parameters.AddWithValue(new Vector(query.Vector.ToArray()));
+    await using NpgsqlDataReader reader = await search.ExecuteReaderAsync();
+    await reader.ReadAsync();
+    return $"{reader.GetString(0)} {reader.GetString(1)}";
+}
+
+static async Task<string> LoadParentAsync(string documentId)
+{
+    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindKnowledge1008;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
+    await db.OpenAsync();
+    await using SqlCommand command = new("SELECT Body FROM dbo.ParentDocuments WHERE DocumentId = @id", db);
+    command.Parameters.AddWithValue("@id", documentId);
+    string? body = (string?)await command.ExecuteScalarAsync();
+    return body ?? $"Parent missing: {documentId}";
+}
+
+static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+{
+    await using NpgsqlCommand command = new(sql, connection);
+    await command.ExecuteNonQueryAsync();
 }
 
 static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
@@ -101,23 +149,6 @@ static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
         options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
         .AsIEmbeddingGenerator();
 }
-
-static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
-{
-    double dot = 0;
-    double leftNorm = 0;
-    double rightNorm = 0;
-    for (int i = 0; i < left.Length; i++)
-    {
-        dot += left[i] * right[i];
-        leftNorm += left[i] * left[i];
-        rightNorm += right[i] * right[i];
-    }
-
-    return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
-}
-
-sealed record ChildChunk(string ParentId, string Text);
 ```
 
 ### Step 3 – Build
@@ -134,11 +165,15 @@ dotnet run
 
 ## 6. Expected Output
 
-The child line varies. The parent line must name `DOC-1` and contain `ORD-1001` and `32.08`.
+```text
+Child: DOC-PACK Staged on lane B.
+Parent: Parent packing note. ORD-1001 Northwind Retail total 32.08. Staged on lane B at WH-NORTH.
+Parent: Parent missing: DOC-UNKNOWN
+```
 
 ## 7. Verification
 
-1. Confirm a child chunk is printed.
-2. Confirm the parent document is `DOC-1`.
-3. Confirm the parent text contains `32.08`.
-4. Confirm embeddings use OpenAI or Ollama.
+1. Confirm the child hit names parent `DOC-PACK`.
+2. Confirm the parent body contains `32.08`.
+3. Confirm the unknown parent prints `Parent missing: DOC-UNKNOWN`.
+4. Confirm the parent is loaded from SQL Server.

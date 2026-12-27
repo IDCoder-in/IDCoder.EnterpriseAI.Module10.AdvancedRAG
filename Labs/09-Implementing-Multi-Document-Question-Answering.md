@@ -2,26 +2,29 @@
 
 ## 1. Context
 
-Some questions need more than one document. Multi-document question answering retrieves several passages, then asks the model to answer from the combined context.
+Some questions need more than one document. `What was packed for ORD-1001 and what is the mug price?` needs the packing note and the catalog note.
 
-This lab retrieves the Northwind packing note and the Contoso restock note, then answers a question that needs both.
+This lab retrieves two documents, asks the model to answer from both, and rejects an empty question plus a weather question that has no matching documents.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `MultiDocumentQaLab`.
 
-The application must print both retrieved documents and a non-empty answer that mentions `ORD-1001` or `32.08`.
+The application must print two source ids for each packing question, a non-empty answer, `Question '': rejected` for an empty question, and `No sources: rejected` for the weather question.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
+docker start learnpath-pgvector
 docker start learnpath-ollama
+$env:GROQ_API_KEY = "<your-groq-key>"
 ```
 
 This lab is self-contained.
@@ -37,6 +40,8 @@ dotnet new console -n MultiDocumentQaLab -f net10.0
 cd MultiDocumentQaLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Npgsql --version 10.0.4
+dotnet add package Pgvector --version 0.3.2
 ```
 
 ### Step 2 – Replace Program.cs
@@ -44,28 +49,105 @@ dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
+using Npgsql;
 using OpenAI;
 using OpenAI.Chat;
+using OpenAI.Embeddings;
+using Pgvector;
 
-string[] documents =
-[
-    "DOC-1 ORD-1001 Northwind Retail packing note. Total 32.08. SKU-TEA 12.50.",
-    "DOC-2 Contoso Cafe restock note. SKU-TEA quantity 20."
-];
+await IndexAsync();
+await AskAsync("What was packed for ORD-1001 and what is the mug price?");
+await AskAsync("What is the SKU-MUG price and the ORD-1001 total?");
+await AskAsync("What is the weather in warehouse WH-NORTH?");
+await AskAsync("   ");
 
-Console.WriteLine("Context:");
-foreach (string document in documents)
+static async Task AskAsync(string question)
 {
-    Console.WriteLine(document);
+    if (string.IsNullOrWhiteSpace(question))
+    {
+        Console.WriteLine("Question '': rejected");
+        return;
+    }
+
+    List<string> sources = await RetrieveAsync(question, 2);
+    if (!HasSupportingSource(question, sources))
+    {
+        Console.WriteLine("No sources: rejected");
+        return;
+    }
+
+    foreach (string source in sources)
+    {
+        Console.WriteLine($"Source: {source}");
+    }
+
+    IChatClient chat = CreateChatClient();
+    ChatResponse response = await chat.GetResponseAsync(
+        "Answer in one sentence using only these sources. Copy SKU names, prices, and totals exactly.\n" +
+        $"{string.Join("\n", sources)}\nQuestion: {question}");
+    Console.WriteLine($"Answer: {response.Text}");
 }
 
-string question = "What is the ORD-1001 total, and which customer restocked SKU-TEA?";
-IChatClient chat = CreateChatClient();
-ChatResponse response = await chat.GetResponseAsync(
-    "Answer only from the documents. Mention ORD-1001, 32.08, and Contoso Cafe.\n" +
-    string.Join('\n', documents) +
-    $"\nQuestion: {question}");
-Console.WriteLine($"Answer: {response.Text}");
+static bool HasSupportingSource(string question, List<string> sources)
+{
+    string[] tokens = question.Split([' ', '?', ',', '.'], StringSplitOptions.RemoveEmptyEntries);
+    return sources.Any(source => tokens.Any(token =>
+        token.Length >= 4 && source.Contains(token, StringComparison.OrdinalIgnoreCase)));
+}
+
+static async Task IndexAsync()
+{
+    var chunks = new[]
+    {
+        "DOC-PACK ORD-1001 packed SKU-TEA and SKU-MUG. Total 32.08.",
+        "DOC-CATALOG SKU-MUG ceramic mug price 7.08.",
+        "DOC-CAFE Contoso Cafe restock note for SKU-TEA."
+    };
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> first = await embeddings.GenerateAsync(chunks[0]);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
+    await connection.ReloadTypesAsync();
+    await ExecuteAsync(connection, $"DROP TABLE IF EXISTS rag_chunks_10_09; CREATE TABLE rag_chunks_10_09 (chunk_text text, embedding vector({first.Vector.Length}))");
+    foreach (string chunk in chunks)
+    {
+        Embedding<float> embedding = await embeddings.GenerateAsync(chunk);
+        await using NpgsqlCommand insert = new("INSERT INTO rag_chunks_10_09 (chunk_text, embedding) VALUES ($1, $2)", connection);
+        insert.Parameters.AddWithValue(chunk);
+        insert.Parameters.AddWithValue(new Vector(embedding.Vector.ToArray()));
+        await insert.ExecuteNonQueryAsync();
+    }
+}
+
+static async Task<List<string>> RetrieveAsync(string question, int take)
+{
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> query = await embeddings.GenerateAsync(question);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await using NpgsqlCommand search = new("SELECT chunk_text FROM rag_chunks_10_09 ORDER BY embedding <=> $1 LIMIT $2", connection);
+    search.Parameters.AddWithValue(new Vector(query.Vector.ToArray()));
+    search.Parameters.AddWithValue(take);
+    List<string> sources = [];
+    await using NpgsqlDataReader reader = await search.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        sources.Add(reader.GetString(0));
+    }
+
+    return sources;
+}
+
+static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+{
+    await using NpgsqlCommand command = new(sql, connection);
+    await command.ExecuteNonQueryAsync();
+}
 
 static IChatClient CreateChatClient()
 {
@@ -91,6 +173,21 @@ static IChatClient CreateChatClient()
         options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
         .AsIChatClient();
 }
+
+static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
+{
+    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+    if (!string.IsNullOrWhiteSpace(openAiKey))
+    {
+        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
+    }
+
+    return new EmbeddingClient(
+        model: "nomic-embed-text",
+        credential: new ApiKeyCredential("ollama"),
+        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
+        .AsIEmbeddingGenerator();
+}
 ```
 
 ### Step 3 – Build
@@ -107,11 +204,12 @@ dotnet run
 
 ## 6. Expected Output
 
-The answer varies. Both documents must be printed. The answer must be non-empty and must mention `ORD-1001` or `32.08`.
+Each packing question prints two `Source:` lines and a non-empty answer. The weather question prints `No sources: rejected`. The empty question prints `Question '': rejected`.
 
 ## 7. Verification
 
-1. Confirm `DOC-1` and `DOC-2` are printed.
-2. Confirm the answer is not empty.
-3. Confirm the answer mentions `ORD-1001` or `32.08`.
-4. Confirm chat uses Groq, OpenAI, or Ollama.
+1. Confirm two sources print for the packing question.
+2. Confirm the second packing question also prints two sources and a non-empty answer.
+3. Confirm the weather question is rejected.
+4. Confirm the empty question is rejected.
+5. Confirm chat uses Groq, OpenAI, or Ollama.

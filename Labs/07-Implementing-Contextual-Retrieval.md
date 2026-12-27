@@ -2,24 +2,26 @@
 
 ## 1. Context
 
-A child sentence can lose the document it came from. Contextual retrieval prepends the document title and customer to each chunk before embedding, so a short chunk still carries `ORD-1001` and `Northwind Retail`.
+A short chunk can lose the document title. **Contextual retrieval** stores the chunk with a short document header so `lane B` still belongs to `ORD-1001`.
 
-This lab compares a bare chunk with a contextual chunk and retrieves with the contextual text.
+This lab compares a bare chunk with a contextual chunk, then rejects an empty question.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `ContextualRetrievalLab`.
 
-The application must print the contextual chunk and retrieve a passage that contains `ORD-1001`.
+The contextual retrieval for `Which lane is ORD-1001 on?` must contain `ORD-1001` and `lane B`. An empty question must be rejected.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
+docker start learnpath-pgvector
 docker start learnpath-ollama
 ```
 
@@ -36,6 +38,8 @@ dotnet new console -n ContextualRetrievalLab -f net10.0
 cd ContextualRetrievalLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Npgsql --version 10.0.4
+dotnet add package Pgvector --version 0.3.2
 ```
 
 ### Step 2 – Replace Program.cs
@@ -43,47 +47,75 @@ dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
+using Npgsql;
 using OpenAI;
 using OpenAI.Embeddings;
+using Pgvector;
 
-var chunks = new[]
+await IndexAsync();
+await SearchAsync("Which lane is ORD-1001 on?");
+await SearchAsync("Where was the mug packed?");
+await SearchAsync("");
+
+static async Task SearchAsync(string question)
 {
-    new Chunk("DOC-1", "Northwind Retail packing note ORD-1001", "Total 32.08. SKU-TEA 12.50."),
-    new Chunk("DOC-2", "Contoso Cafe restock note", "SKU-TEA quantity 20."),
-    new Chunk("DOC-3", "Fabrikam Foods invoice", "SKU-MUG 7.08.")
-};
-
-foreach (Chunk chunk in chunks)
-{
-    Console.WriteLine($"Bare: {chunk.Text}");
-    Console.WriteLine($"Contextual: {chunk.Context} {chunk.Text}");
-}
-
-IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
-Chunk retrieved = await RetrieveAsync(embeddings, chunks, "ORD-1001 total");
-Console.WriteLine($"Retrieved: {retrieved.DocumentId} {retrieved.Context} {retrieved.Text}");
-
-static async Task<Chunk> RetrieveAsync(
-    IEmbeddingGenerator<string, Embedding<float>> embeddings,
-    Chunk[] chunks,
-    string query)
-{
-    Embedding<float> queryEmbedding = await embeddings.GenerateAsync(query);
-    Chunk best = chunks[0];
-    double bestScore = double.NegativeInfinity;
-    foreach (Chunk chunk in chunks)
+    if (string.IsNullOrWhiteSpace(question))
     {
-        string contextual = $"{chunk.Context} {chunk.Text}";
-        Embedding<float> embedding = await embeddings.GenerateAsync(contextual);
-        double score = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
-        if (score > bestScore)
-        {
-            bestScore = score;
-            best = chunk;
-        }
+        Console.WriteLine("Question '': rejected");
+        return;
     }
 
-    return best;
+    Console.WriteLine($"Bare: {await RetrieveAsync("bare_text", question)}");
+    Console.WriteLine($"Contextual: {await RetrieveAsync("contextual_text", question)}");
+}
+
+static async Task IndexAsync()
+{
+    var rows = new[]
+    {
+        new Row("Staged on lane B.", "ORD-1001 Northwind packing note. Staged on lane B."),
+        new Row("Keep upright.", "SKU-MUG warehouse SOP. Keep upright.")
+    };
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> first = await embeddings.GenerateAsync(rows[0].Contextual);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
+    await connection.ReloadTypesAsync();
+    await ExecuteAsync(connection, $"DROP TABLE IF EXISTS rag_chunks_10_07; CREATE TABLE rag_chunks_10_07 (bare_text text, contextual_text text, bare_embedding vector({first.Vector.Length}), contextual_embedding vector({first.Vector.Length}))");
+    foreach (Row row in rows)
+    {
+        Embedding<float> bare = await embeddings.GenerateAsync(row.Bare);
+        Embedding<float> contextual = await embeddings.GenerateAsync(row.Contextual);
+        await using NpgsqlCommand insert = new("INSERT INTO rag_chunks_10_07 (bare_text, contextual_text, bare_embedding, contextual_embedding) VALUES ($1, $2, $3, $4)", connection);
+        insert.Parameters.AddWithValue(row.Bare);
+        insert.Parameters.AddWithValue(row.Contextual);
+        insert.Parameters.AddWithValue(new Vector(bare.Vector.ToArray()));
+        insert.Parameters.AddWithValue(new Vector(contextual.Vector.ToArray()));
+        await insert.ExecuteNonQueryAsync();
+    }
+}
+
+static async Task<string> RetrieveAsync(string column, string question)
+{
+    string embeddingColumn = column == "bare_text" ? "bare_embedding" : "contextual_embedding";
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> query = await embeddings.GenerateAsync(question);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await using NpgsqlCommand search = new($"SELECT {column} FROM rag_chunks_10_07 ORDER BY {embeddingColumn} <=> $1 LIMIT 1", connection);
+    search.Parameters.AddWithValue(new Vector(query.Vector.ToArray()));
+    return (string?)await search.ExecuteScalarAsync() ?? string.Empty;
+}
+
+static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+{
+    await using NpgsqlCommand command = new(sql, connection);
+    await command.ExecuteNonQueryAsync();
 }
 
 static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
@@ -101,22 +133,7 @@ static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
         .AsIEmbeddingGenerator();
 }
 
-static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
-{
-    double dot = 0;
-    double leftNorm = 0;
-    double rightNorm = 0;
-    for (int i = 0; i < left.Length; i++)
-    {
-        dot += left[i] * right[i];
-        leftNorm += left[i] * left[i];
-        rightNorm += right[i] * right[i];
-    }
-
-    return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
-}
-
-sealed record Chunk(string DocumentId, string Context, string Text);
+sealed record Row(string Bare, string Contextual);
 ```
 
 ### Step 3 – Build
@@ -133,10 +150,11 @@ dotnet run
 
 ## 6. Expected Output
 
-Each chunk prints a bare line and a contextual line. The retrieved line must contain `ORD-1001`.
+The contextual line for the lane question must contain `ORD-1001` and `lane B`. The empty question prints `Question '': rejected`.
 
 ## 7. Verification
 
-1. Confirm the contextual chunk for `DOC-1` contains `ORD-1001`.
-2. Confirm the retrieved passage contains `ORD-1001`.
-3. Confirm embeddings use OpenAI or Ollama.
+1. Confirm the contextual lane result contains `ORD-1001`.
+2. Confirm the contextual lane result contains `lane B`.
+3. Confirm the mug question also prints bare and contextual lines.
+4. Confirm the empty question is rejected.

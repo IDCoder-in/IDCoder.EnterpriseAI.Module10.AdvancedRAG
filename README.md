@@ -1,6 +1,8 @@
 # Module 10 – Advanced RAG Engineering
 
-This module improves retrieval quality, grounded answers, and operating cost. You will rewrite and expand queries, retrieve with multiple strategies, rerank results, use metadata and parent-child chunks, answer across documents, and measure retrieval quality, groundedness, and faithfulness.
+This module improves retrieval quality, grounded answers, and operating cost for the Northwind Knowledge Operations Platform. You will rewrite and expand queries, retrieve with multiple strategies, rerank results, use metadata and parent-child chunks, answer across documents, and measure retrieval quality, groundedness, and faithfulness.
+
+Labs use SQL Server for live order facts, PostgreSQL with pgvector for passages, Ollama for embeddings, and Groq or Ollama for chat. Each lab prints more than one query variation and includes corner cases such as an empty question, an unauthorized role, or a missing citation.
 
 ## Learning objectives
 
@@ -11,11 +13,13 @@ This module improves retrieval quality, grounded answers, and operating cost. Yo
 - Answer questions that span multiple documents.
 - Evaluate retrieval quality, groundedness, and faithfulness.
 - Reduce RAG latency and token cost without hiding the trade-offs.
+- Handle empty questions, unauthorized roles, and ungrounded answers.
 
 ## Prerequisites
 
 - A working understanding of RAG from Module 09.
 - Ability to generate embeddings and call a chat model from .NET.
+- Docker Desktop running.
 
 ## Required software and technology
 
@@ -24,9 +28,9 @@ This module improves retrieval quality, grounded answers, and operating cost. Yo
 - Docker Desktop
 - SQL Server container `learnpath-sql` for live order facts
 - PostgreSQL with pgvector container `learnpath-pgvector`
+- Redis container `learnpath-redis` for repeated-query cache
 - Ollama container `learnpath-ollama` with `nomic-embed-text` and `llama3.2:1b`
 - A Groq API key for hosted chat, or Ollama for local chat
-- The vector store named in each lab
 
 ## Labs
 
@@ -45,4 +49,4 @@ This module improves retrieval quality, grounded answers, and operating cost. Yo
 
 ## Recommended learning sequence
 
-Follow the labs in the order listed above. Retrieval improvements come first. Evaluation and cost labs come last so you can measure the earlier changes.
+Follow the labs in the order listed above. Retrieval improvements come first. Evaluation and cost labs come last so you can measure the earlier changes. Run each lab with the happy-path question, then repeat the corner cases in the verification section.

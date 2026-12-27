@@ -2,24 +2,26 @@
 
 ## 1. Context
 
-Enterprise retrieval must respect warehouse, customer, and document type. Metadata-aware retrieval filters the corpus before it ranks passages.
+A Warehouse user must not retrieve a Finance invoice. **Metadata-aware retrieval** filters pgvector rows by role before ranking.
 
-This lab keeps only `WH-NORTH` documents, then retrieves the packing note for `ORD-1001`.
+This lab retrieves for `Warehouse` and `Finance`, then rejects role `Unknown`.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `MetadataRetrievalLab`.
 
-The application must print the filtered document identifiers and a retrieved passage that contains `ORD-1001` and `WH-NORTH`.
+Warehouse retrieval must return `DOC-PACK`. Finance retrieval must return `DOC-INV`. Role `Unknown` must print `Role Unknown: rejected`.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
+docker start learnpath-pgvector
 docker start learnpath-ollama
 ```
 
@@ -36,6 +38,8 @@ dotnet new console -n MetadataRetrievalLab -f net10.0
 cd MetadataRetrievalLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Npgsql --version 10.0.4
+dotnet add package Pgvector --version 0.3.2
 ```
 
 ### Step 2 – Replace Program.cs
@@ -43,48 +47,75 @@ dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
+using Npgsql;
 using OpenAI;
 using OpenAI.Embeddings;
+using Pgvector;
 
-var documents = new[]
+await IndexAsync();
+await SearchAsync("Warehouse", "What is the total of ORD-1001?");
+await SearchAsync("Finance", "What is the margin of ORD-1001?");
+await SearchAsync("Unknown", "What is the total of ORD-1001?");
+
+static async Task SearchAsync(string role, string question)
 {
-    new Document("DOC-1", "WH-NORTH", "ORD-1001 Northwind Retail packing note. Total 32.08. Warehouse WH-NORTH."),
-    new Document("DOC-2", "WH-SOUTH", "ORD-1002 Contoso Cafe packing note. Total 18.40. Warehouse WH-SOUTH."),
-    new Document("DOC-3", "WH-NORTH", "SKU-MUG restock note. Warehouse WH-NORTH.")
-};
-
-string warehouse = "WH-NORTH";
-Document[] filtered = documents.Where(document => document.Warehouse == warehouse).ToArray();
-Console.WriteLine($"Filter: {warehouse}");
-foreach (Document document in filtered)
-{
-    Console.WriteLine($"Allowed: {document.Id}");
-}
-
-IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
-Document retrieved = await RetrieveAsync(embeddings, filtered, "ORD-1001 total");
-Console.WriteLine($"Retrieved: {retrieved.Id} {retrieved.Text}");
-
-static async Task<Document> RetrieveAsync(
-    IEmbeddingGenerator<string, Embedding<float>> embeddings,
-    Document[] documents,
-    string query)
-{
-    Embedding<float> queryEmbedding = await embeddings.GenerateAsync(query);
-    Document best = documents[0];
-    double bestScore = double.NegativeInfinity;
-    foreach (Document document in documents)
+    if (role is not ("Warehouse" or "Finance"))
     {
-        Embedding<float> embedding = await embeddings.GenerateAsync(document.Text);
-        double score = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
-        if (score > bestScore)
-        {
-            bestScore = score;
-            best = document;
-        }
+        Console.WriteLine($"Role {role}: rejected");
+        return;
     }
 
-    return best;
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> query = await embeddings.GenerateAsync(question);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await using NpgsqlCommand search = new("""
+        SELECT document_id, chunk_text FROM rag_chunks_10_06
+        WHERE role_name = $1
+        ORDER BY embedding <=> $2
+        LIMIT 1
+        """, connection);
+    search.Parameters.AddWithValue(role);
+    search.Parameters.AddWithValue(new Vector(query.Vector.ToArray()));
+    await using NpgsqlDataReader reader = await search.ExecuteReaderAsync();
+    await reader.ReadAsync();
+    Console.WriteLine($"{role}: {reader.GetString(0)} {reader.GetString(1)}");
+}
+
+static async Task IndexAsync()
+{
+    var chunks = new[]
+    {
+        new Chunk("DOC-PACK", "Warehouse", "Packing note for ORD-1001. Total 32.08. Packed at WH-NORTH."),
+        new Chunk("DOC-INV", "Finance", "Finance invoice for ORD-1001. Margin 4.20.")
+    };
+    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
+    Embedding<float> first = await embeddings.GenerateAsync(chunks[0].Text);
+    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
+    builder.UseVector();
+    await using NpgsqlDataSource dataSource = builder.Build();
+    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
+    await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
+    await connection.ReloadTypesAsync();
+    await ExecuteAsync(connection, $"DROP TABLE IF EXISTS rag_chunks_10_06; CREATE TABLE rag_chunks_10_06 (document_id text, role_name text, chunk_text text, embedding vector({first.Vector.Length}))");
+    foreach (Chunk chunk in chunks)
+    {
+        Embedding<float> embedding = await embeddings.GenerateAsync(chunk.Text);
+        await using NpgsqlCommand insert = new("INSERT INTO rag_chunks_10_06 (document_id, role_name, chunk_text, embedding) VALUES ($1, $2, $3, $4)", connection);
+        insert.Parameters.AddWithValue(chunk.Id);
+        insert.Parameters.AddWithValue(chunk.Role);
+        insert.Parameters.AddWithValue(chunk.Text);
+        insert.Parameters.AddWithValue(new Vector(embedding.Vector.ToArray()));
+        await insert.ExecuteNonQueryAsync();
+    }
+}
+
+static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+{
+    await using NpgsqlCommand command = new(sql, connection);
+    await command.ExecuteNonQueryAsync();
 }
 
 static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
@@ -102,22 +133,7 @@ static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
         .AsIEmbeddingGenerator();
 }
 
-static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
-{
-    double dot = 0;
-    double leftNorm = 0;
-    double rightNorm = 0;
-    for (int i = 0; i < left.Length; i++)
-    {
-        dot += left[i] * right[i];
-        leftNorm += left[i] * left[i];
-        rightNorm += right[i] * right[i];
-    }
-
-    return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
-}
-
-sealed record Document(string Id, string Warehouse, string Text);
+sealed record Chunk(string Id, string Role, string Text);
 ```
 
 ### Step 3 – Build
@@ -134,11 +150,15 @@ dotnet run
 
 ## 6. Expected Output
 
-The allowed documents must be `DOC-1` and `DOC-3`. The retrieved line must contain `ORD-1001` and `WH-NORTH`.
+```text
+Warehouse: DOC-PACK Packing note for ORD-1001. Total 32.08. Packed at WH-NORTH.
+Finance: DOC-INV Finance invoice for ORD-1001. Margin 4.20.
+Role Unknown: rejected
+```
 
 ## 7. Verification
 
-1. Confirm `DOC-2` is not listed as allowed.
-2. Confirm the retrieved passage contains `ORD-1001`.
-3. Confirm the retrieved passage contains `WH-NORTH`.
-4. Confirm embeddings use OpenAI or Ollama.
+1. Confirm Warehouse returns `DOC-PACK` and does not include `4.20`.
+2. Confirm Finance returns `DOC-INV`.
+3. Confirm role `Unknown` is rejected.
+4. Confirm the role filter is applied in SQL.

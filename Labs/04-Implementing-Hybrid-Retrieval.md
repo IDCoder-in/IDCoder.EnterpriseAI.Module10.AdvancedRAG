@@ -4,17 +4,18 @@
 
 Keyword search finds exact identifiers. Vector search finds meaning. Hybrid retrieval combines both scores so `ORD-1001` and `tea packing` can both surface the same packing note.
 
-This lab ranks documents with a keyword score plus a cosine score.
+This lab ranks documents for `ORD-1001 tea packing`, `SKU-MUG`, and an empty query.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `HybridRetrievalLab`.
 
-The application must print a ranked list. The first document must be `DOC-1`.
+The first document for `ORD-1001 tea packing` must be `DOC-1`. The first document for `SKU-MUG` must be `DOC-3`. An empty query must be rejected.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - An OpenAI API key, or Ollama with `nomic-embed-text`
 - PowerShell or another terminal
 
@@ -53,24 +54,31 @@ var documents = new Dictionary<string, string>
     ["DOC-3"] = "Fabrikam Foods invoice for SKU-MUG 7.08."
 };
 
-string query = "ORD-1001 tea packing";
 IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
-Embedding<float> queryEmbedding = await embeddings.GenerateAsync(query);
+await RankAsync(embeddings, documents, "ORD-1001 tea packing");
+await RankAsync(embeddings, documents, "SKU-MUG");
+await RankAsync(embeddings, documents, "");
 
-var ranked = new List<(string Id, double Score)>();
-foreach ((string id, string text) in documents)
+static async Task RankAsync(IEmbeddingGenerator<string, Embedding<float>> embeddings, Dictionary<string, string> documents, string query)
 {
-    Embedding<float> embedding = await embeddings.GenerateAsync(text);
-    double vectorScore = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
-    double keywordScore = KeywordScore(query, text);
-    double hybrid = (0.5 * vectorScore) + (0.5 * keywordScore);
-    ranked.Add((id, hybrid));
-    Console.WriteLine($"{id} vector={vectorScore:F3} keyword={keywordScore:F3} hybrid={hybrid:F3}");
-}
+    if (string.IsNullOrWhiteSpace(query))
+    {
+        Console.WriteLine("Query '': rejected");
+        return;
+    }
 
-foreach ((string id, double score) in ranked.OrderByDescending(item => item.Score))
-{
-    Console.WriteLine($"Ranked: {id} {score:F3}");
+    Embedding<float> queryEmbedding = await embeddings.GenerateAsync(query);
+    var ranked = new List<(string Id, double Score)>();
+    foreach ((string id, string text) in documents)
+    {
+        Embedding<float> embedding = await embeddings.GenerateAsync(text);
+        double vectorScore = Cosine(queryEmbedding.Vector.Span, embedding.Vector.Span);
+        double keywordScore = KeywordScore(query, text);
+        ranked.Add((id, (0.5 * vectorScore) + (0.5 * keywordScore)));
+    }
+
+    string winner = ranked.OrderByDescending(item => item.Score).First().Id;
+    Console.WriteLine($"Query '{query}': {winner}");
 }
 
 static double KeywordScore(string query, string text)
@@ -78,6 +86,19 @@ static double KeywordScore(string query, string text)
     string[] terms = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     int hits = terms.Count(term => text.Contains(term, StringComparison.OrdinalIgnoreCase));
     return terms.Length == 0 ? 0 : (double)hits / terms.Length;
+}
+
+static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
+{
+    double dot = 0, leftNorm = 0, rightNorm = 0;
+    for (int i = 0; i < left.Length; i++)
+    {
+        dot += left[i] * right[i];
+        leftNorm += left[i] * left[i];
+        rightNorm += right[i] * right[i];
+    }
+
+    return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
 }
 
 static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
@@ -93,21 +114,6 @@ static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
         credential: new ApiKeyCredential("ollama"),
         options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
         .AsIEmbeddingGenerator();
-}
-
-static double Cosine(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
-{
-    double dot = 0;
-    double leftNorm = 0;
-    double rightNorm = 0;
-    for (int i = 0; i < left.Length; i++)
-    {
-        dot += left[i] * right[i];
-        leftNorm += left[i] * left[i];
-        rightNorm += right[i] * right[i];
-    }
-
-    return dot / (Math.Sqrt(leftNorm) * Math.Sqrt(rightNorm));
 }
 ```
 
@@ -125,10 +131,15 @@ dotnet run
 
 ## 6. Expected Output
 
-The score lines vary. The first `Ranked:` line must name `DOC-1`.
+```text
+Query 'ORD-1001 tea packing': DOC-1
+Query 'SKU-MUG': DOC-3
+Query '': rejected
+```
 
 ## 7. Verification
 
-1. Confirm each document prints vector, keyword, and hybrid scores.
-2. Confirm the first ranked document is `DOC-1`.
-3. Confirm embeddings use OpenAI or Ollama.
+1. Confirm the mixed query ranks `DOC-1` first.
+2. Confirm the mug query ranks `DOC-3` first.
+3. Confirm the empty query is rejected.
+4. Confirm both keyword and vector scores are used.

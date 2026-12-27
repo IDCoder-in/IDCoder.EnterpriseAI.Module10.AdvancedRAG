@@ -2,24 +2,26 @@
 
 ## 1. Context
 
-RAG cost grows with retrieved tokens and extra model calls. This lab compares a full-document prompt with a short retrieved chunk, then prints token usage and elapsed time.
+RAG cost grows with retrieved tokens and extra model calls. This lab compares a full-document prompt with a short retrieved chunk, then repeats the short question through Redis so the second lookup is a cache hit. An empty question is rejected.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `RagCostLab`.
 
-The application must print token counts and elapsed milliseconds for a full-context call and a retrieved-chunk call. Both answers must be non-empty.
+The application must print token counts and elapsed milliseconds for a full-context call and a retrieved-chunk call. Both answers must be non-empty. The first Redis lookup must print `Cache: miss`. The repeated lookup must print `Cache: hit`. An empty question must print `Question '': rejected`.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
+docker start learnpath-redis
 docker start learnpath-ollama
+$env:GROQ_API_KEY = "<your-groq-key>"
 ```
 
 This lab is self-contained.
@@ -35,6 +37,7 @@ dotnet new console -n RagCostLab -f net10.0
 cd RagCostLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package StackExchange.Redis --version 2.8.16
 ```
 
 ### Step 2 – Replace Program.cs
@@ -45,29 +48,63 @@ using System.Diagnostics;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Chat;
+using StackExchange.Redis;
 
-string fullContext =
-    "DOC-1 ORD-1001 Northwind Retail packing note. Total 32.08. SKU-TEA 12.50. SKU-MUG 7.08. " +
-    "DOC-2 Contoso Cafe restock note for SKU-TEA. DOC-3 Fabrikam Foods invoice for SKU-MUG 7.08. " +
-    "Warehouse notes, carrier scans, and unrelated catalog text for SKU-TEA and SKU-MUG.";
-string retrievedChunk = "DOC-1 ORD-1001 Northwind Retail packing note. Total 32.08.";
+string fullContext = """
+    ORD-1001 Northwind Retail packing note. SKU-TEA 12.50. SKU-MUG 7.08. Total 32.08.
+    Warehouse SOP. Cold-pack tea. Keep the mug upright. Courier pickup is 16:00.
+    Finance invoice. Margin 4.20. Payment terms Net 15.
+    """;
+string shortContext = "ORD-1001 Northwind Retail total 32.08.";
 string question = "What is the total of ORD-1001?";
 
-IChatClient chat = CreateChatClient();
-await MeasureAsync(chat, "Full", fullContext, question);
-await MeasureAsync(chat, "Retrieved", retrievedChunk, question);
+await AskAsync("full", fullContext, question);
+string shortAnswer = await AskAsync("short", shortContext, question);
 
-static async Task MeasureAsync(IChatClient chat, string label, string context, string question)
+await using ConnectionMultiplexer redis = await ConnectionMultiplexer.ConnectAsync("localhost:6379");
+IDatabase cache = redis.GetDatabase();
+string cacheKey = "rag:cost:ORD-1001";
+await cache.KeyDeleteAsync(cacheKey);
+
+if (await cache.StringGetAsync(cacheKey) is { HasValue: true } cached)
 {
-    var stopwatch = Stopwatch.StartNew();
+    Console.WriteLine("Cache: hit");
+    Console.WriteLine($"cached answer {cached}");
+}
+else
+{
+    Console.WriteLine("Cache: miss");
+    await cache.StringSetAsync(cacheKey, shortAnswer, TimeSpan.FromMinutes(10));
+}
+
+if (await cache.StringGetAsync(cacheKey) is { HasValue: true } repeated)
+{
+    Console.WriteLine("Cache: hit");
+    Console.WriteLine($"cached answer {repeated}");
+}
+
+await AskAsync("empty", shortContext, "   ");
+
+static async Task<string> AskAsync(string name, string context, string question)
+{
+    if (string.IsNullOrWhiteSpace(question))
+    {
+        Console.WriteLine("Question '': rejected");
+        return string.Empty;
+    }
+
+    IChatClient chat = CreateChatClient();
+    Stopwatch watch = Stopwatch.StartNew();
     ChatResponse response = await chat.GetResponseAsync(
-        $"Answer only from this context.\nContext: {context}\nQuestion: {question}");
-    stopwatch.Stop();
-    long inputTokens = response.Usage?.InputTokenCount ?? 0;
-    long outputTokens = response.Usage?.OutputTokenCount ?? 0;
-    Console.WriteLine($"{label}Answer: {response.Text}");
-    Console.WriteLine($"{label}Tokens: input={inputTokens} output={outputTokens} total={inputTokens + outputTokens}");
-    Console.WriteLine($"{label}ElapsedMs: {stopwatch.ElapsedMilliseconds}");
+        "Reply with one sentence. Copy the decimal total from the context. Do not copy digits from the order id.\n" +
+        $"Context: {context}\nQuestion: {question}");
+    watch.Stop();
+    string answer = response.Text ?? string.Empty;
+    int tokens = context.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+    Console.WriteLine($"{name} tokens {tokens}");
+    Console.WriteLine($"{name} ms {watch.ElapsedMilliseconds}");
+    Console.WriteLine($"{name} answer {answer}");
+    return answer;
 }
 
 static IChatClient CreateChatClient()
@@ -110,11 +147,12 @@ dotnet run
 
 ## 6. Expected Output
 
-The answers and timings vary. Both answers must be non-empty. Token and elapsed lines must be printed for `Full` and `Retrieved`.
+Elapsed times vary. The short context token count must be smaller than the full context token count. Both answers must be non-empty. Redis must print `Cache: miss` and then `Cache: hit`. The empty question must print `Question '': rejected`.
 
 ## 7. Verification
 
-1. Confirm both answers are not empty.
-2. Confirm token counts are printed for both calls.
-3. Confirm elapsed milliseconds are printed for both calls.
-4. Confirm chat uses Groq, OpenAI, or Ollama.
+1. Confirm the short token count is smaller than the full token count.
+2. Confirm both answers are not empty.
+3. Confirm the first Redis lookup prints `Cache: miss`.
+4. Confirm the repeated lookup prints `Cache: hit` and the cached answer.
+5. Confirm the empty question is rejected.

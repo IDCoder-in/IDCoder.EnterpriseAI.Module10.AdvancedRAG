@@ -2,26 +2,23 @@
 
 ## 1. Context
 
-A first-pass retriever can return several plausible passages. A reranker scores those candidates against the question and keeps the best one for generation.
+The first retriever can return several plausible passages. **Reranking** scores those candidates again with a stricter rule, such as exact order id plus warehouse, and keeps the best one.
 
-This lab retrieves three candidates, then asks a chat model to rerank them for `What is the total of ORD-1001?`.
+This lab retrieves three candidates for `ORD-1001 WH-NORTH`, reranks them, and rejects an empty candidate list.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `RerankLab`.
 
-The application must print the candidate list and a reranked winner that contains `ORD-1001`.
+The reranked winner must be `DOC-1`. An empty candidate list must print `Candidates: rejected`.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
-docker start learnpath-ollama
 ```
 
 This lab is self-contained.
@@ -35,63 +32,59 @@ mkdir C:\LearnPath\Module10\Lab05
 cd C:\LearnPath\Module10\Lab05
 dotnet new console -n RerankLab -f net10.0
 cd RerankLab
-dotnet add package Microsoft.Extensions.AI --version 11.1.0
-dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
 ```
 
 ### Step 2 – Replace Program.cs
 
 ```csharp
-using System.ClientModel;
-using Microsoft.Extensions.AI;
-using OpenAI;
-using OpenAI.Chat;
-
-string[] candidates =
-[
-    "DOC-2 Contoso Cafe restock note for SKU-TEA.",
-    "DOC-1 ORD-1001 Northwind Retail packing note. Total 32.08. SKU-TEA 12.50.",
-    "DOC-3 Fabrikam Foods invoice for SKU-MUG 7.08."
-];
-
-string question = "What is the total of ORD-1001?";
-Console.WriteLine("Candidates:");
-foreach (string candidate in candidates)
+var candidates = new[]
 {
-    Console.WriteLine(candidate);
-}
+    new Candidate("DOC-2", "Contoso Cafe restock note for SKU-TEA.", 0.81),
+    new Candidate("DOC-1", "ORD-1001 Northwind Retail packing note. Total 32.08. Packed at WH-NORTH.", 0.74),
+    new Candidate("DOC-3", "Fabrikam Foods invoice for SKU-MUG 7.08.", 0.69)
+};
 
-IChatClient chat = CreateChatClient();
-ChatResponse rerank = await chat.GetResponseAsync(
-    "Rerank these passages for the question. Reply with the single best passage only.\n" +
-    $"Question: {question}\n" +
-    string.Join('\n', candidates));
-Console.WriteLine($"Reranked: {rerank.Text.Trim()}");
+Rerank("ORD-1001 WH-NORTH", candidates);
+Rerank("SKU-MUG", candidates);
+Rerank("ORD-1001", []);
 
-static IChatClient CreateChatClient()
+static void Rerank(string query, Candidate[] candidates)
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    if (candidates.Length == 0)
     {
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        Console.WriteLine("Candidates: rejected");
+        return;
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    Candidate winner = candidates
+        .Select(candidate => candidate with { Score = candidate.Score + Bonus(query, candidate.Text) })
+        .OrderByDescending(candidate => candidate.Score)
+        .First();
+    Console.WriteLine($"Query '{query}': {winner.Id}");
+}
+
+static double Bonus(string query, string text)
+{
+    double bonus = 0;
+    if (query.Contains("ORD-1001", StringComparison.OrdinalIgnoreCase) && text.Contains("ORD-1001", StringComparison.OrdinalIgnoreCase))
     {
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        bonus += 0.30;
     }
 
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
+    if (query.Contains("WH-NORTH", StringComparison.OrdinalIgnoreCase) && text.Contains("WH-NORTH", StringComparison.OrdinalIgnoreCase))
+    {
+        bonus += 0.20;
+    }
+
+    if (query.Contains("SKU-MUG", StringComparison.OrdinalIgnoreCase) && text.Contains("SKU-MUG", StringComparison.OrdinalIgnoreCase))
+    {
+        bonus += 0.40;
+    }
+
+    return bonus;
 }
+
+sealed record Candidate(string Id, string Text, double Score);
 ```
 
 ### Step 3 – Build
@@ -108,10 +101,15 @@ dotnet run
 
 ## 6. Expected Output
 
-The reranked text varies. The candidate list must include `DOC-1`. The reranked line must contain `ORD-1001`.
+```text
+Query 'ORD-1001 WH-NORTH': DOC-1
+Query 'SKU-MUG': DOC-3
+Candidates: rejected
+```
 
 ## 7. Verification
 
-1. Confirm three candidates are printed.
-2. Confirm the reranked passage contains `ORD-1001`.
-3. Confirm chat uses Groq, OpenAI, or Ollama.
+1. Confirm the warehouse query reranks `DOC-1` first even though `DOC-2` started with a higher vector score.
+2. Confirm the mug query reranks `DOC-3` first.
+3. Confirm the empty candidate list is rejected.
+4. Confirm the bonus uses exact identifiers.

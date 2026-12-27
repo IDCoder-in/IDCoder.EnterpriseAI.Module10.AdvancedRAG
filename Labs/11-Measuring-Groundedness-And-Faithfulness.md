@@ -4,24 +4,26 @@
 
 A fluent answer can still invent facts. Groundedness checks whether the answer stays inside the retrieved context. Faithfulness checks whether the answer matches the source total.
 
-This lab generates an answer for `ORD-1001`, then scores groundedness and faithfulness with simple checks plus a model judgment.
+This lab generates an answer for `ORD-1001`, scores a faithful answer, and scores a planted unfaithful answer that says `99.00`.
 
 ## 2. Goal
 
 Create a .NET 10 console application named `GroundednessLab`.
 
-The application must print a non-empty answer, a groundedness result, and a faithfulness result. Faithfulness must be `true` when the answer contains `32.08`.
+The application must print a non-empty answer, a groundedness result, and a faithfulness result. The planted `99.00` answer must print `Grounded: False` and `Faithful: False`. An empty answer must also print `Grounded: False`.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
 - PowerShell or another terminal
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
+docker start learnpath-sql
 docker start learnpath-ollama
+$env:GROQ_API_KEY = "<your-groq-key>"
 ```
 
 This lab is self-contained.
@@ -37,33 +39,78 @@ dotnet new console -n GroundednessLab -f net10.0
 cd GroundednessLab
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Microsoft.Data.SqlClient --version 6.1.8
 ```
 
 ### Step 2 – Replace Program.cs
 
 ```csharp
 using System.ClientModel;
+using System.Text.RegularExpressions;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Chat;
 
-string context = "DOC-1 ORD-1001 Northwind Retail packing note. Total 32.08.";
-string question = "What is the total of ORD-1001?";
+string fact = await ReadOrderAsync();
+string context = $"{fact}. Packing note for ORD-1001.";
 IChatClient chat = CreateChatClient();
-ChatResponse answerResponse = await chat.GetResponseAsync(
-    $"Answer only from this context. Include the total.\nContext: {context}\nQuestion: {question}");
-string answer = answerResponse.Text.Trim();
+ChatResponse response = await chat.GetResponseAsync(
+    $"Answer only from this context.\nContext: {context}\nQuestion: What is the total of ORD-1001?");
+string answer = response.Text ?? string.Empty;
 Console.WriteLine($"Answer: {answer}");
+Score("model", answer, context);
+Score("planted", "ORD-1001 total is 99.00.", context);
+Score("empty", "", context);
 
-bool faithful = answer.Contains("32.08", StringComparison.Ordinal);
-bool grounded = answer.Contains("ORD-1001", StringComparison.Ordinal) || faithful;
-Console.WriteLine($"Grounded: {grounded}");
-Console.WriteLine($"Faithful: {faithful}");
+static void Score(string name, string answer, string context)
+{
+    bool grounded = !string.IsNullOrWhiteSpace(answer) && NumbersStayInContext(answer, context);
+    bool faithful = answer.Contains("32.08", StringComparison.OrdinalIgnoreCase);
+    Console.WriteLine($"{name} Grounded: {grounded}");
+    Console.WriteLine($"{name} Faithful: {faithful}");
+}
 
-ChatResponse judgment = await chat.GetResponseAsync(
-    "Reply with GROUNDED if the answer uses only the context. Otherwise reply with UNGROUNDED.\n" +
-    $"Context: {context}\nAnswer: {answer}");
-Console.WriteLine($"Judgment: {judgment.Text.Trim()}");
+static bool NumbersStayInContext(string answer, string context)
+{
+    foreach (Match match in Regex.Matches(answer, @"\d+\.\d+"))
+    {
+        if (!context.Contains(match.Value, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static async Task<string> ReadOrderAsync()
+{
+    const string master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
+    await using (SqlConnection connection = new(master))
+    {
+        await connection.OpenAsync();
+        await using SqlCommand createDb = new("IF DB_ID('NorthwindKnowledge1011') IS NULL CREATE DATABASE [NorthwindKnowledge1011];", connection);
+        await createDb.ExecuteNonQueryAsync();
+    }
+
+    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindKnowledge1011;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
+    await db.OpenAsync();
+    await using SqlCommand seed = new("""
+        IF OBJECT_ID('dbo.Orders') IS NULL
+        CREATE TABLE dbo.Orders (OrderId nvarchar(20) PRIMARY KEY, Total decimal(10,2) NOT NULL);
+        MERGE dbo.Orders AS target
+        USING (SELECT 'ORD-1001' AS OrderId, 32.08 AS Total) AS source
+        ON target.OrderId = source.OrderId
+        WHEN MATCHED THEN UPDATE SET Total = source.Total
+        WHEN NOT MATCHED THEN INSERT VALUES (source.OrderId, source.Total);
+        """, db);
+    await seed.ExecuteNonQueryAsync();
+    await using SqlCommand read = new("SELECT OrderId, Total FROM dbo.Orders WHERE OrderId = 'ORD-1001'", db);
+    await using SqlDataReader reader = await read.ExecuteReaderAsync();
+    await reader.ReadAsync();
+    return $"{reader.GetString(0)} total {reader.GetDecimal(1):0.00}";
+}
 
 static IChatClient CreateChatClient()
 {
@@ -105,11 +152,20 @@ dotnet run
 
 ## 6. Expected Output
 
-The answer and judgment vary. The answer must be non-empty. `Faithful` must be `True` when the answer contains `32.08`.
+The model answer varies and must be non-empty. The planted and empty answers must print:
+
+```text
+planted Grounded: False
+planted Faithful: False
+empty Grounded: False
+empty Faithful: False
+```
+
+If the model answer contains `32.08` and no other decimal amount, it must also print `model Grounded: True` and `model Faithful: True`.
 
 ## 7. Verification
 
-1. Confirm the answer is not empty.
-2. Confirm groundedness and faithfulness lines are printed.
-3. Confirm faithfulness is `True` if the answer contains `32.08`.
-4. Confirm chat uses Groq, OpenAI, or Ollama.
+1. Confirm the model answer is not empty.
+2. Confirm the planted `99.00` answer is not grounded and not faithful.
+3. Confirm the empty answer is not grounded.
+4. Confirm the order total is read from SQL Server.
