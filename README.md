@@ -21,7 +21,11 @@ This module improves retrieval quality, grounded answers, and operating cost. Yo
 
 - .NET 10 SDK
 - Git
-- A chat model and an embedding model
+- Docker Desktop
+- SQL Server container `learnpath-sql` for live order facts
+- PostgreSQL with pgvector container `learnpath-pgvector`
+- Ollama container `learnpath-ollama` with `nomic-embed-text` and `llama3.2:1b`
+- A Groq API key for hosted chat, or Ollama for local chat
 - The vector store named in each lab
 
 ## Labs
