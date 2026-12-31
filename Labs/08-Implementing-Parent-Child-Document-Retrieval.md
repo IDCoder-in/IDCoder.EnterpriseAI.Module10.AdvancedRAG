@@ -2,31 +2,42 @@
 
 ## 1. Context
 
-A child chunk can be the best match, but the answer often needs the parent document. **Parent-child retrieval** finds the child, then loads the parent packing note from SQL Server.
+The size of a chunk is a compromise. **Small** chunks are found precisely, but they contain too little for an answer. **Large** chunks contain everything, but they are found less precisely. **Parent-child retrieval** uses both sizes:
 
-This lab retrieves a child about `lane B`, loads parent `DOC-PACK`, and rejects an unknown child id.
+```text
+search in small CHILDREN (sentences) ─▶ hit ─▶ give the model the large PARENT (section)
+```
+
+> **Concept – the register of a cookbook.** You look up "cinnamon" in the register. The entry is one word: small and precise. But you do not cook with the entry. You open the **whole recipe** on page 84. The child finds, the parent answers.
 
 ## 2. Goal
 
-Create a .NET 10 console application named `ParentChildLab`.
-
-The application must print the child hit, the parent document containing `32.08`, and `Parent missing: DOC-UNKNOWN`.
+- Compare small and large chunks.
+- Find with the child and answer with the parent.
+- Use a window of sentences as a second way.
+- Avoid sending the same parent twice.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- An OpenAI API key, or Ollama with `nomic-embed-text`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), or an OpenAI API key. Groq has no embedding model in this LearnPath
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-pgvector
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
 docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull nomic-embed-text
 ```
 
-This lab is self-contained.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
@@ -35,145 +46,335 @@ This lab is self-contained.
 ```powershell
 mkdir C:\LearnPath\Module10\Lab08
 cd C:\LearnPath\Module10\Lab08
-dotnet new console -n ParentChildLab -f net10.0
-cd ParentChildLab
+dotnet new console -n ParentChild -f net10.0
+cd ParentChild
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
-dotnet add package Npgsql --version 10.0.4
-dotnet add package Pgvector --version 0.3.2
 ```
 
-### Step 2 – Replace Program.cs
+**Replace the entire file:** `Program.cs`
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+```
+
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
+
+**Create:** `Embed.cs`
 
 ```csharp
 using System.ClientModel;
-using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.AI;
-using Npgsql;
 using OpenAI;
-using OpenAI.Embeddings;
-using Pgvector;
 
-await SeedParentAsync();
-await IndexChildrenAsync();
-string child = await RetrieveChildAsync("Which lane is ORD-1001 on?");
-Console.WriteLine($"Child: {child}");
-Console.WriteLine($"Parent: {await LoadParentAsync("DOC-PACK")}");
-Console.WriteLine($"Parent: {await LoadParentAsync("DOC-UNKNOWN")}");
-
-static async Task SeedParentAsync()
+public static class Embed
 {
-    const string master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    await using (SqlConnection connection = new(master))
+    public static IEmbeddingGenerator<string, Embedding<float>> Generator { get; } = Create();
+
+    public static async Task<float[]> TextAsync(string text) =>
+        (await Generator.GenerateAsync(text)).Vector.ToArray();
+
+    // 1.0 = same direction (same meaning), near 0 = unrelated.
+    public static double Cosine(float[] a, float[] b)
     {
-        await connection.OpenAsync();
-        await using SqlCommand createDb = new("IF DB_ID('NorthwindKnowledge1008') IS NULL CREATE DATABASE [NorthwindKnowledge1008];", connection);
-        await createDb.ExecuteNonQueryAsync();
+        double dot = 0, lengthA = 0, lengthB = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            dot += a[i] * b[i];
+            lengthA += a[i] * a[i];
+            lengthB += b[i] * b[i];
+        }
+        return dot / (Math.Sqrt(lengthA) * Math.Sqrt(lengthB));
     }
 
-    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindKnowledge1008;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
-    await db.OpenAsync();
-    await using SqlCommand seed = new("""
-        IF OBJECT_ID('dbo.ParentDocuments') IS NULL
-        CREATE TABLE dbo.ParentDocuments (DocumentId nvarchar(40) PRIMARY KEY, Body nvarchar(max) NOT NULL);
-        MERGE dbo.ParentDocuments AS target
-        USING (SELECT 'DOC-PACK' AS DocumentId, 'Parent packing note. ORD-1001 Northwind Retail total 32.08. Staged on lane B at WH-NORTH.' AS Body) AS source
-        ON target.DocumentId = source.DocumentId
-        WHEN MATCHED THEN UPDATE SET Body = source.Body
-        WHEN NOT MATCHED THEN INSERT VALUES (source.DocumentId, source.Body);
-        """, db);
-    await seed.ExecuteNonQueryAsync();
-}
-
-static async Task IndexChildrenAsync()
-{
-    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
-    Embedding<float> child = await embeddings.GenerateAsync("Staged on lane B.");
-    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
-    builder.UseVector();
-    await using NpgsqlDataSource dataSource = builder.Build();
-    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
-    await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
-    await connection.ReloadTypesAsync();
-    await ExecuteAsync(connection, $"DROP TABLE IF EXISTS rag_chunks_10_08; CREATE TABLE rag_chunks_10_08 (parent_id text, child_text text, embedding vector({child.Vector.Length}))");
-    await using NpgsqlCommand insert = new("INSERT INTO rag_chunks_10_08 (parent_id, child_text, embedding) VALUES ($1, $2, $3)", connection);
-    insert.Parameters.AddWithValue("DOC-PACK");
-    insert.Parameters.AddWithValue("Staged on lane B.");
-    insert.Parameters.AddWithValue(new Vector(child.Vector.ToArray()));
-    await insert.ExecuteNonQueryAsync();
-}
-
-static async Task<string> RetrieveChildAsync(string question)
-{
-    IEmbeddingGenerator<string, Embedding<float>> embeddings = CreateEmbeddingGenerator();
-    Embedding<float> query = await embeddings.GenerateAsync(question);
-    NpgsqlDataSourceBuilder builder = new("Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath");
-    builder.UseVector();
-    await using NpgsqlDataSource dataSource = builder.Build();
-    await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
-    await using NpgsqlCommand search = new("SELECT parent_id, child_text FROM rag_chunks_10_08 ORDER BY embedding <=> $1 LIMIT 1", connection);
-    search.Parameters.AddWithValue(new Vector(query.Vector.ToArray()));
-    await using NpgsqlDataReader reader = await search.ExecuteReaderAsync();
-    await reader.ReadAsync();
-    return $"{reader.GetString(0)} {reader.GetString(1)}";
-}
-
-static async Task<string> LoadParentAsync(string documentId)
-{
-    await using SqlConnection db = new("Server=localhost,1433;Database=NorthwindKnowledge1008;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True");
-    await db.OpenAsync();
-    await using SqlCommand command = new("SELECT Body FROM dbo.ParentDocuments WHERE DocumentId = @id", db);
-    command.Parameters.AddWithValue("@id", documentId);
-    string? body = (string?)await command.ExecuteScalarAsync();
-    return body ?? $"Parent missing: {documentId}";
-}
-
-static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
-{
-    await using NpgsqlCommand command = new(sql, connection);
-    await command.ExecuteNonQueryAsync();
-}
-
-static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
-{
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    private static IEmbeddingGenerator<string, Embedding<float>> Create()
     {
-        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
-    }
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return new OpenAIClient(openAiKey)
+                .GetEmbeddingClient("text-embedding-3-small").AsIEmbeddingGenerator();
 
-    return new EmbeddingClient(
-        model: "nomic-embed-text",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIEmbeddingGenerator();
+        OpenAIClientOptions local = new() { Endpoint = new Uri("http://localhost:11434/v1") };
+        return new OpenAIClient(new ApiKeyCredential("ollama"), local)
+            .GetEmbeddingClient("nomic-embed-text").AsIEmbeddingGenerator();
+    }
 }
 ```
 
-### Step 3 – Build
+`Embed.cs` is plumbing. It picks an embedding provider (OpenAI, otherwise local Ollama) and offers `Embed.TextAsync(text)` and `Embed.Cosine(a, b)`.
+
+**Create:** `Guide.cs`
+
+```csharp
+using System.Text.RegularExpressions;
+
+public sealed record Child(int Parent, int Position, string Text);
+
+public static class Guide
+{
+    // The parents: complete sections
+    public static readonly string[] Sections =
+    [
+        "Brewing green tea. Use water with 70 degrees, not boiling water. Boiling water makes it bitter. Let it stand for 2 minutes. You can use the leaves three times.",
+        "Brewing black tea. Use boiling water. Let it stand for 4 minutes. With milk, it can stand longer.",
+        "Caring for the teapot. Rinse it with hot water after use. Do not use soap, because the clay takes on the taste. Let it dry without the lid.",
+        "Storing tea. Keep it dry and dark. Strong smells such as coffee spoil the tea. Use a tin with a tight lid."
+    ];
+
+    // The children: single sentences that know their parent
+    public static readonly Child[] Children = Sections
+        .SelectMany((s, p) => Regex.Split(s, @"(?<=\.)\s+").Select((text, i) => new Child(p, i, text))).ToArray();
+
+    public static async Task<List<(int Index, double Score)>> RankAsync(string question, IEnumerable<string> texts)
+    {
+        float[] q = await Embed.TextAsync(question);
+        return (await Embed.Generator.GenerateAsync(texts.ToArray()))
+            .Select((e, i) => (i, Embed.Cosine(q, e.Vector.ToArray()))).OrderByDescending(x => x.Item2).ToList();
+    }
+}
+```
+
+The important detail is `Parent`: each child remembers where it comes from. You must store this while indexing.
+
+### Step 2 – Small, large, or both
+
+> **Concept.** Each child stores the number of its parent. The search compares the question only with the children. After a hit, you use this number to get the complete parent.
+
+**Create:** `SmallLargeBoth.cs`
+
+```csharp
+public static class SmallLargeBoth
+{
+    public static async Task RunAsync()
+    {
+        foreach (string question in new[] { "Why is my green tea bitter?", "Can I wash the pot with soap?" })
+        {
+            var child = (await Guide.RankAsync(question, Guide.Children.Select(c => c.Text)))[0];
+            var section = (await Guide.RankAsync(question, Guide.Sections))[0];
+            Console.WriteLine($"Q: {question}");
+            Console.WriteLine($"   only small   {child.Score:0.000}: {Guide.Children[child.Index].Text}");
+            Console.WriteLine($"   only large   {section.Score:0.000}: {Guide.Sections[section.Index]}");
+            Console.WriteLine($"   child finds, parent answers: {Guide.Sections[Guide.Children[child.Index].Parent]}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "1") await SmallLargeBoth.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
+```
+
+Output:
+
+```text
+Q: Why is my green tea bitter?
+   only small   0.725: Boiling water makes it bitter.
+   only large   0.760: Brewing green tea. Use water with 70 degrees, not boiling water. Boiling water makes it bitter. Let it stand for 2 minutes. You can use the leaves three times.
+   child finds, parent answers: Brewing green tea. Use water with 70 degrees, not boiling water. Boiling water makes it bitter. Let it stand for 2 minutes. You can use the leaves three times.
+Q: Can I wash the pot with soap?
+   only small   0.662: Do not use soap, because the clay takes on the taste.
+   only large   0.701: Caring for the teapot. Rinse it with hot water after use. Do not use soap, because the clay takes on the taste. Let it dry without the lid.
+   child finds, parent answers: Caring for the teapot. Rinse it with hot water after use. Do not use soap, because the clay takes on the taste. Let it dry without the lid.
+```
+
+The small hit is exact, but it does not contain what the user needs next, for example the right temperature. The parent does. In this small guide, the large chunks work just as well: the sections are short, and their scores are even a little higher. The next step shows when this changes.
+
+### Step 3 – Long sections hide details
+
+> **Concept.** Real sections are often much longer. The longer the section, the more a single detail disappears in its vector. The child still finds it.
+
+**Create:** `HiddenDetail.cs`
+
+```csharp
+public static class HiddenDetail
+{
+    public static async Task RunAsync()
+    {
+        const string detail = "Dogs are welcome in the tea garden.";
+        string longSection = "About our house. The house was built in 1890. It has two floors and a small garden. We renovated the kitchen in 2015. " +
+            "The tea room has 30 seats. The walls are blue. " + detail + " The menu changes each month. We bake the cakes ourselves. Groups can reserve a table by phone. The next bus stop is 200 metres away.";
+        const string other = "Rules for the pet food shop next door. They sell food for cats and dogs. Their door is on the left side.";
+
+        const string question = "Can I bring my dog?";
+        float[] q = await Embed.TextAsync(question);
+        Console.WriteLine($"Q: {question}");
+        Console.WriteLine($"   long section with the answer : {Embed.Cosine(q, await Embed.TextAsync(longSection)):0.000}");
+        Console.WriteLine($"   other section, wrong         : {Embed.Cosine(q, await Embed.TextAsync(other)):0.000}");
+        Console.WriteLine($"   child sentence of the answer : {Embed.Cosine(q, await Embed.TextAsync(detail)):0.000}");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await HiddenDetail.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+Q: Can I bring my dog?
+   long section with the answer : 0.510
+   other section, wrong         : 0.562
+   child sentence of the answer : 0.618
+```
+
+With large chunks only, the **wrong** section wins. With children, the right one is far ahead.
+
+### Step 4 – A window instead of the parent
+
+> **Concept – sentence window.** Some parents are too long for the prompt. Then take only the sentences **around** the hit. It is a small parent that you cut out when you need it.
+
+**Create:** `Window.cs`
+
+```csharp
+public static class Window
+{
+    public static async Task RunAsync()
+    {
+        Child hit = Guide.Children[(await Guide.RankAsync("Why is my green tea bitter?", Guide.Children.Select(c => c.Text)))[0].Index];
+        foreach (int size in new[] { 0, 1, 2 })
+        {
+            var window = Guide.Children.Where(c => c.Parent == hit.Parent && Math.Abs(c.Position - hit.Position) <= size);      // never leave the parent
+            string text = string.Join(" ", window.Select(c => c.Text));
+            Console.WriteLine($"window {size}: {text.Length,3} characters: {text}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await Window.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+window 0:  30 characters: Boiling water makes it bitter.
+window 1: 104 characters: Use water with 70 degrees, not boiling water. Boiling water makes it bitter. Let it stand for 2 minutes.
+window 2: 159 characters: Brewing green tea. Use water with 70 degrees, not boiling water. Boiling water makes it bitter. Let it stand for 2 minutes. You can use the leaves three times.
+```
+
+### Step 5 – Two children, one parent
+
+> **Concept.** Often several children of the same section are found. Without a check, you send the same parent two or three times and pay for it each time. Group the hits by parent. Many hits in one parent are also a good sign that it is important.
+
+**Create:** `SameParent.cs`
+
+```csharp
+public static class SameParent
+{
+    public static async Task RunAsync()
+    {
+        var hits = (await Guide.RankAsync("What water do I use for green tea, and why does it get bitter?", Guide.Children.Select(c => c.Text))).Take(5).Select(h => Guide.Children[h.Index]).ToList();
+        Console.WriteLine("found children:");
+        foreach (Child c in hits) Console.WriteLine($"   section {c.Parent}: {c.Text}");
+
+        int[] parents = hits.Select(h => h.Parent).ToArray();
+        Console.WriteLine($"without a check: {parents.Length} parents, {parents.Sum(p => Guide.Sections[p].Length)} characters");
+        Console.WriteLine($"each parent once: {parents.Distinct().Count()} parents, {parents.Distinct().Sum(p => Guide.Sections[p].Length)} characters");
+        foreach (var g in hits.GroupBy(h => h.Parent).OrderByDescending(g => g.Count())) Console.WriteLine($"   section {g.Key}: {g.Count()} hit(s)");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await SameParent.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+found children:
+   section 0: Boiling water makes it bitter.
+   section 0: Brewing green tea.
+   section 3: Strong smells such as coffee spoil the tea.
+   section 1: Use boiling water.
+   section 1: Brewing black tea.
+without a check: 5 parents, 618 characters
+each parent once: 3 parents, 362 characters
+   section 0: 2 hit(s)
+   section 1: 2 hit(s)
+   section 3: 1 hit(s)
 ```
 
 ## 5. Execution
+
+Run every part in order:
 
 ```powershell
 dotnet run
 ```
 
+Or run one part, for example part 2:
+
+```powershell
+dotnet run -- 2
+```
+
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await SmallLargeBoth.RunAsync();
+if (only is "all" or "2") await HiddenDetail.RunAsync();
+if (only is "all" or "3") await Window.RunAsync();
+if (only is "all" or "4") await SameParent.RunAsync();
+```
+
 ## 6. Expected Output
 
-```text
-Child: DOC-PACK Staged on lane B.
-Parent: Parent packing note. ORD-1001 Northwind Retail total 32.08. Staged on lane B at WH-NORTH.
-Parent: Parent missing: DOC-UNKNOWN
-```
+Scores depend on the embedding model.
+
+| Method | Search | Prompt |
+|---|---|---|
+| Small chunks | Precise | Too little |
+| Large chunks | Less precise | Enough |
+| Child → parent | Precise | Enough |
+| Child → window | Precise | As much as you choose |
 
 ## 7. Verification
 
-1. Confirm the child hit names parent `DOC-PACK`.
-2. Confirm the parent body contains `32.08`.
-3. Confirm the unknown parent prints `Parent missing: DOC-UNKNOWN`.
-4. Confirm the parent is loaded from SQL Server.
+1. Part 1: the parent contains more than the child.
+2. Part 2: compare the scores of the long section, the wrong section and the child.
+3. Part 4: count how often the same parent would be sent.
+4. **Try it.** Ask "How long does black tea have to stand?" Does the child come from the right section? (The sentence alone does not say which tea. Combine this lab with Lab 07.)
+5. **Think.** What must you do with the children if a parent changes? (Delete and create all of its children again.)
+
+**Key takeaways**
+
+- Find with small pieces, answer with large ones.
+- Each child must know its parent.
+- Send each parent only once.
+
+Next: [Lab 09 – Implementing Multi-Document Question Answering](09-Implementing-Multi-Document-Question-Answering.md)
